@@ -120,7 +120,7 @@ class TelegramNotifier:
             ok &= self._send_one(chunk)
         return ok
 
-    def send_document(self, path, caption: str = "") -> bool:
+    def send_document(self, path, caption: str = "", *, fallback: bool = True) -> bool:
         """
         Send a local file as a Telegram document (e.g. a results CSV).
 
@@ -139,6 +139,8 @@ class TelegramNotifier:
             return False
         if self._direct_ready and self._post_document(path, caption):
             return True
+        if not fallback:
+            return False
         return self.send(f"[attachment unavailable] {caption or path.name}: <code>{html.escape(str(path))}</code>")
 
     def _post_document(self, path: Path, caption: str) -> bool:

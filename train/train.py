@@ -63,7 +63,7 @@ from utils.logging_setup import (
     timestamp,
 )
 from modules.metrics import psnr as psnr_metric, ssim as ssim_metric
-from utils.notify import RunNotifier
+from utils.notify import RunNotifier, TelegramNotifier
 from utils.training.dataloader import build_dataloader
 
 try:
@@ -228,12 +228,17 @@ def train_vae(
     amp_dtype: torch.dtype = torch.float32,
     tqdm_every: int = 20,
     wandb_run=None,
+    accumulation_steps: int = 1,
 ):
     """Generic VAE training loop driven by ``model.loss_terms``."""
     if logger is None:
         logger = logging.getLogger(__name__)
 
-    optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
+    n_train = len(dataloader) // accumulation_steps * accumulation_steps
+    if not n_train:
+        raise ValueError("Training split must contain at least one effective batch")
     # 5-epoch linear warmup (0.01x -> 1x lr), then the cosine decay over the
     # remaining epochs. Added for the 2026-09 retrain (docs/new_plan.md): the
     # 2026-08 grid showed early-epoch instability on the small/unstable cells
@@ -293,28 +298,37 @@ def train_vae(
             leave=False,
             file=sys.stdout,
             dynamic_ncols=True,
+            disable=not sys.stdout.isatty(),
+            total=n_train,
         )
         for i, x_batch in enumerate(train_bar, start=1):
+            if i > n_train:
+                break
             x_batch = x_batch.to(device, non_blocking=True)
             if epoch == 1 and i == 1:
                 log_tensor(logger, "x_batch", x_batch)
 
-            optimizer.zero_grad(set_to_none=True)
+            if (i - 1) % accumulation_steps == 0:
+                optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                 terms = model(x_batch, beta, lambda_physics, use_physics)
                 loss = terms["loss"].mean()
 
+            step_loss = loss / accumulation_steps
             if needs_scaler:
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                scaler.step(optimizer)
-                scaler.update()
+                scaler.scale(step_loss).backward()
             else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
+                step_loss.backward()
+            if i % accumulation_steps == 0:
+                if needs_scaler:
+                    scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(trainable, max_norm=1.0)
+                if needs_scaler:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
 
             with torch.no_grad():
                 run_loss += loss.detach()
@@ -322,7 +336,7 @@ def train_vae(
                 run_sam += terms["sam"].detach().mean()
                 run_kld += terms["kld"].detach().mean()
 
-            if i % tqdm_every == 0:
+            if not train_bar.disable and i % tqdm_every == 0:
                 # One sync per tqdm_every batches, not every batch.
                 train_bar.set_postfix(
                     loss=f"{(run_loss / i).item():.4f}",
@@ -331,7 +345,6 @@ def train_vae(
                 )
         train_bar.close()
 
-        n_train = max(len(dataloader), 1)
         train_loss = (run_loss / n_train).item()
         train_mse = (run_mse / n_train).item()
         train_sam = (run_sam / n_train).item()
@@ -358,6 +371,7 @@ def train_vae(
                 leave=False,
                 file=sys.stdout,
                 dynamic_ncols=True,
+                disable=not sys.stdout.isatty(),
             )
             with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                 for j, x_val in enumerate(val_bar, start=1):
@@ -374,7 +388,7 @@ def train_vae(
                     recon_val = terms["recon"]
                     v_psnr += psnr_metric(x_val, recon_val)
                     v_ssim += ssim_metric(x_val, recon_val)
-                    if j % tqdm_every == 0:
+                    if not val_bar.disable and j % tqdm_every == 0:
                         val_bar.set_postfix(
                             loss=f"{(v_loss / j).item():.4f}",
                             mse=f"{(v_mse / j).item():.4f}",
@@ -491,6 +505,8 @@ def train_vae(
                     "val_mse_final": val_mse_final,
                     "val_psnr": val_psnr,
                     "val_ssim": val_ssim,
+                    "peak_cuda_reserved_bytes": (
+                        torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None),
                     **ckpt_meta,
                 },
                 path,
@@ -560,10 +576,14 @@ def parse_args() -> argparse.Namespace:
     # Hyper-parameters
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--accumulation-steps", type=int, default=1,
+                        help="Microbatches averaged per optimizer step")
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--beta", type=float, default=None)
     parser.add_argument("--lambda-physics", type=float, default=None)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--loader-seed", type=int, default=None,
+                        help="Isolate the training data order from model and corruption RNG")
     parser.add_argument("--patience", type=int, default=None,
                         help="Early-stopping patience (epochs with neither val "
                              "SAM nor val recon-MSE improving). CLI > dataset "
@@ -577,6 +597,9 @@ def parse_args() -> argparse.Namespace:
 
     # Checkpointing
     parser.add_argument("--ckpt-dir", default="model")
+    parser.add_argument("--init-checkpoint", type=Path,
+                        help="Frozen L3 initialization for prism-adapter")
+    parser.add_argument("--no-telegram", action="store_true")
 
     # Perf toggles
     parser.add_argument("--compile", action="store_true",
@@ -629,6 +652,12 @@ def main():
 
     epochs = _resolve(args.epochs, hp, "epochs", 100)
     batch_size = _resolve(args.batch_size, hp, "batch_size", settings.batch_size)
+    if args.accumulation_steps < 1:
+        raise ValueError("--accumulation-steps must be positive")
+    if args.init_checkpoint and args.model != "prism-adapter":
+        raise ValueError("--init-checkpoint is supported for prism-adapter")
+    if args.model == "prism-adapter" and args.init_checkpoint is None:
+        raise ValueError("prism-adapter requires --init-checkpoint pointing to the same-seed L3 checkpoint")
     num_workers = _resolve(args.num_workers, hp, "num_workers", settings.num_workers)
     lr = _resolve(args.lr, hp, "lr", 1e-4)
     beta = _resolve(args.beta, hp, "beta", 1e-3)
@@ -683,7 +712,11 @@ def main():
         "dataset": args.dataset,
         "loss_type": args.loss,
         "seed": seed,
+        "loader_seed": args.loader_seed,
         "batch_size": batch_size,
+        "effective_batch_size": batch_size * args.accumulation_steps,
+        "accumulation_steps": args.accumulation_steps,
+        "init_checkpoint": str(args.init_checkpoint) if args.init_checkpoint else None,
         "platform": platform.node(),
         "lambda_physics": lambda_physics,
         "beta": beta,
@@ -703,11 +736,14 @@ def main():
         loss=args.loss,
         epochs_planned=epochs,
         seed=seed,
+        tg=TelegramNotifier(enabled=not args.no_telegram),
     )
 
     resolved_cfg = {
         "epochs": epochs,
         "batch_size": batch_size,
+        "effective_batch_size": batch_size * args.accumulation_steps,
+        "accumulation_steps": args.accumulation_steps,
         "num_workers": num_workers,
         "lr": lr,
         "beta": beta,
@@ -730,7 +766,8 @@ def main():
         # Fails loudly here, with the dataset name and both numbers, rather than
         # 500 frames deep as an opaque assert inside SpectralBranch.forward.
         preflight_vram(device, batch_size, logger)
-        verify_channels(args.dataset, args.data_root)
+        if args.packed_root is None:
+            verify_channels(args.dataset, args.data_root)
 
         # ---- Dataloaders ----
         train_loader = build_dataloader(
@@ -739,6 +776,7 @@ def main():
             packed_root=args.packed_root,
             batch_size=batch_size, shuffle=True, num_workers=num_workers,
             cache_ram=args.cache_ram, limit=args.limit_train,
+            generator=torch.Generator().manual_seed(args.loader_seed) if args.loader_seed is not None else None,
         )
         val_loader = build_dataloader(
             args.dataset, "valid",
@@ -764,6 +802,10 @@ def main():
 
         # ---- Model ----
         raw_model = build_model(args.model).to(device)
+        if args.init_checkpoint:
+            initial = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
+            raw_model.initialize_frozen_backbone(initial["model_state_dict"])
+            logger.info("Frozen L3 backbone initialized from %s", args.init_checkpoint)
 
         # Materialize LazyLinear layers with a single dummy forward before training.
         dummy = torch.randn(
@@ -774,6 +816,7 @@ def main():
             raw_model(dummy)
 
         n_params = sum(p.numel() for p in raw_model.parameters())
+        ckpt_meta["trainable_parameters"] = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
         logger.info(f"Model parameters: {n_params:,} ({n_params / 1e6:.2f}M)")
 
         model = _LossTermsAdapter(raw_model)
@@ -861,6 +904,7 @@ def main():
             notifier=notifier,
             amp_dtype=amp_dtype,
             wandb_run=wandb_run,
+            accumulation_steps=args.accumulation_steps,
         )
     except BaseException as e:
         tb = traceback.format_exc()

@@ -1,0 +1,339 @@
+"""Run the PRISM architecture grid, then evaluate and publish its combined results."""
+
+import argparse
+import html
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from itertools import product
+from pathlib import Path
+
+from inference.prism_recovery_report import L3, produce_report
+
+
+DATASETS = ("IIRS", "AVIRIS", "CRIMS")
+EFFECTIVE_BATCH = {"IIRS": 32, "AVIRIS": 16, "CRIMS": 16}
+MODELS = (
+    L3, "prism-corruption-control",
+    "prism-mask", "prism-adapter", "prism-gate-shared", "prism-gate",
+    "prism-multiscale", "prism-continuum", "prism-joint",
+)
+
+
+@dataclass(frozen=True)
+class Cell:
+    dataset: str
+    model: str
+    seed: int
+
+    @property
+    def name(self):
+        return f"{self.dataset}__{self.model}__seed{self.seed}"
+
+    def checkpoint(self, root, select="sam"):
+        return root / self.dataset / f"{self.model}_seed{self.seed}_best{select}.pt"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--datasets", default=",".join(DATASETS))
+    parser.add_argument("--models", default=",".join(MODELS))
+    parser.add_argument("--seeds", default="67,69")
+    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--patience", type=int, default=60,
+                        help="Default is the full 60-epoch budget for every arm")
+    parser.add_argument("--microbatch", type=int, default=2)
+    parser.add_argument("--eval-batch", type=int, default=2)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--probe-patches", type=int, default=64,
+                        help="P1–P5 patch cap per checkpoint (0 disables legacy probes)")
+    parser.add_argument("--limit-train", type=int, default=0, help="Cap packed training patches for a pilot")
+    parser.add_argument("--limit-test", type=int, default=0, help="Cap test patches for a pilot")
+    parser.add_argument("--packed-root", type=Path, default=Path("data/packed"))
+    parser.add_argument("--reference-ckpt-dir", type=Path, default=Path("model"),
+                        help="Directory containing existing dataset subdirectories with best-SAM L3 checkpoints")
+    parser.add_argument("--out-dir", type=Path, default=Path("results/prism_recovery"))
+    parser.add_argument("--no-telegram", action="store_true")
+    parser.add_argument("--no-wandb", action="store_true")
+    parser.add_argument("--input-noise", action="store_true",
+                        help="Also evaluate per-band input Gaussian noise at the six levels")
+    parser.add_argument("--relative-noise", action="store_true",
+                        help="Also scale latent noise by training-set per-channel standard deviations")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--evaluate-only", action="store_true",
+                        help="Use this grid's completed training cells and retry missing inference")
+    parser.add_argument("--publish-only", action="store_true",
+                        help="Rebuild and deliver tables from available cached inference")
+    args = parser.parse_args()
+    try:
+        args.datasets = tuple(dict.fromkeys(item.strip().upper() for item in args.datasets.split(",")))
+        requested = tuple(dict.fromkeys(item.strip() for item in args.models.split(",")))
+        args.seeds = tuple(dict.fromkeys(int(seed) for seed in args.seeds.split(",")))
+        if not set(args.datasets) <= set(DATASETS) or not set(requested) <= set(MODELS):
+            raise ValueError(f"Supported datasets: {DATASETS}. Supported models: {MODELS}.")
+        if "prism-adapter" in requested and L3 not in requested:
+            raise ValueError("prism-adapter requires the existing vae-our-nl reference in the grid")
+        args.models = tuple(model for model in MODELS if model in requested)
+        if any(seed < 0 for seed in args.seeds) or min(args.epochs, args.patience, args.microbatch, args.eval_batch) < 1:
+            raise ValueError("Use positive epoch and batch values, and nonnegative seeds")
+        if min(args.workers, args.probe_patches, args.limit_train, args.limit_test) < 0 or any(
+                EFFECTIVE_BATCH[ds] % args.microbatch for ds in args.datasets):
+            raise ValueError("Microbatch must divide each dataset's effective batch and workers must be nonnegative")
+        if args.limit_train and args.limit_train < max(EFFECTIVE_BATCH[ds] for ds in args.datasets):
+            raise ValueError("--limit-train must allow at least one effective batch")
+        if args.evaluate_only and args.publish_only:
+            raise ValueError("Choose one of --evaluate-only or --publish-only")
+    except ValueError as exc:
+        parser.error(str(exc))
+    args.out_dir = args.out_dir.resolve()
+    args.packed_root = args.packed_root.resolve()
+    args.reference_ckpt_dir = args.reference_ckpt_dir.resolve()
+    return args
+
+
+def preflight(args):
+    import numpy as np
+    import torch
+
+    from modules.registry import MODEL_NAMES
+    from utils.config import DATASETS as config
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required for the remote grid. Use --dry-run to preview the plan.")
+    props = torch.cuda.get_device_properties(0)
+    print(f"GPU: {props.name}, {props.total_memory / 1024**3:.1f} GiB", flush=True)
+    if not set(args.models) <= set(MODEL_NAMES):
+        raise ValueError("Run manifest contains an unregistered model")
+    splits = (("train", "test") if args.probe_patches or args.relative_noise else ("test",)) if args.evaluate_only else (
+        "train", "valid", "test")
+    for dataset in args.datasets:
+        for split in splits:
+            path = args.packed_root / dataset / f"{split}.npy"
+            shape = np.load(path, mmap_mode="r", allow_pickle=False).shape
+            minimum = EFFECTIVE_BATCH[dataset] if split == "train" else 1
+            if len(shape) != 4 or shape[0] < minimum or shape[1:] != (64, 64, config[dataset]["input_channels"]):
+                raise ValueError(f"{path}: unexpected shape {shape}, expected at least {minimum} 64x64 patches")
+
+
+def run_stage(command, log):
+    log.parent.mkdir(parents=True, exist_ok=True)
+    print(f"{log.stem} -> {log}", flush=True)
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(f"\n[{datetime.now(timezone.utc).isoformat()}] {subprocess.list2cmdline(command)}\n")
+        handle.flush()
+        status = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, check=False).returncode
+    if status:
+        print(f"[FAIL] {log.stem}: exit {status}. Details in {log}", flush=True)
+    return status == 0
+
+
+def do_train(args, cell, root, log):
+    command = [
+        sys.executable, "-u", "-m", "train.train",
+        "--model", cell.model, "--dataset", cell.dataset, "--loss", "physics", "--seed", str(cell.seed),
+        "--loader-seed", str(cell.seed),
+        "--epochs", str(args.epochs), "--patience", str(args.patience), "--ckpt-dir", str(root),
+        "--packed-root", str(args.packed_root / cell.dataset), "--num-workers", str(args.workers),
+        "--batch-size", str(args.microbatch),
+        "--accumulation-steps", str(EFFECTIVE_BATCH[cell.dataset] // args.microbatch),
+    ]
+    if args.no_telegram:
+        command.append("--no-telegram")
+    if args.no_wandb:
+        command.append("--no-wandb")
+    if args.limit_train:
+        command.extend(("--limit-train", str(args.limit_train)))
+    if cell.model == "prism-adapter":
+        base = Cell(cell.dataset, L3, cell.seed).checkpoint(args.reference_ckpt_dir)
+        command.extend(("--init-checkpoint", str(base)))
+    return run_stage(command, log)
+
+
+def do_evaluate(args, cell, checkpoint, output, log):
+    command = [
+        sys.executable, "-u", "-m", "inference.prism_recovery",
+        "--dataset", cell.dataset, "--model", cell.model, "--seed", str(cell.seed),
+        "--checkpoint", str(checkpoint), "--out", str(output),
+        "--packed-root", str(args.packed_root / cell.dataset), "--batch-size", str(args.eval_batch),
+        "--num-workers", str(args.workers),
+    ]
+    if args.input_noise:
+        command.append("--input-noise")
+    if args.relative_noise:
+        command.append("--relative-noise")
+    if args.limit_test:
+        command.extend(("--limit-test", str(args.limit_test)))
+    return run_stage(command, log)
+
+
+def do_probes(args, cell, checkpoint, out):
+    return run_stage([
+        sys.executable, "-u", "-m", "inference.probes",
+        "--dataset", cell.dataset, "--model", cell.model, "--loss", "physics", "--seed", str(cell.seed),
+        "--split", "test", "--ckpt", str(checkpoint), "--packed-root", str(args.packed_root / cell.dataset),
+        "--out-dir", str(out / "probes"), "--max-patches", str(args.probe_patches),
+        "--probe-batch", str(args.eval_batch), "--p5-max-patches", str(min(8, args.probe_patches)),
+    ], out / "logs" / f"{cell.name}-probes.log")
+
+
+def ready_checkpoint(path, marker):
+    return (marker.is_file() and path.is_file() and
+            marker.read_text(encoding="utf-8").strip() == checkpoint_signature(path))
+
+
+def checkpoint_signature(path):
+    stat = path.stat()
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def main():
+    args = parse_args()
+    cells = [Cell(dataset, model, seed) for dataset, model, seed in product(args.datasets, args.models, args.seeds)]
+    references = {cell: cell.checkpoint(args.reference_ckpt_dir) for cell in cells if cell.model == L3}
+    print(f"PRISM recovery | {len(cells)} evaluation cells | {len(cells) - len(references)} to train "
+          f"| {len(references)} existing L3 checkpoints | {args.epochs} epochs | patience {args.patience} | best SAM")
+    print(f"seeds={args.seeds}, microbatch={args.microbatch}, inference batch={args.eval_batch}")
+    for dataset in args.datasets:
+        print(f"{dataset}: effective batch {EFFECTIVE_BATCH[dataset]}, "
+              f"{EFFECTIVE_BATCH[dataset] // args.microbatch} accumulation steps")
+    if args.dry_run:
+        for index, cell in enumerate(cells, 1):
+            if cell in references:
+                detail = f" (reuse {references[cell]})"
+            elif cell.model == "prism-adapter":
+                detail = " (frozen backbone from same-seed L3)"
+            else:
+                detail = ""
+            print(f"{index:02d}/{len(cells):02d} {cell.name}{detail}")
+        print(f"Evaluation: deterministic reconstruction, six latent sigmas, two dropout masks, "
+              f"interpolation and P1–P5 ({args.probe_patches} probe patches)")
+        return 0
+
+    from utils.notify import TelegramNotifier
+
+    os.environ.setdefault("WANDB_CONSOLE", "off")
+    os.environ["TQDM_DISABLE"] = "True"
+    out = args.out_dir
+    missing = [path for path in references.values() if not path.is_file() or not path.stat().st_size]
+    if missing:
+        paths = "\n".join(str(path) for path in missing)
+        raise FileNotFoundError(f"Missing existing L3 checkpoints. Set --reference-ckpt-dir to their root.\n{paths}")
+    if not args.publish_only:
+        preflight(args)
+    manifest = {
+        "protocol": 2, "datasets": list(args.datasets), "models": list(args.models), "seeds": list(args.seeds),
+        "epochs": args.epochs, "patience": args.patience, "select": "sam", "loss": "physics",
+        "effective_batch": {key: EFFECTIVE_BATCH[key] for key in args.datasets},
+        "microbatch": args.microbatch, "eval_batch": args.eval_batch,
+        "input_noise": args.input_noise, "packed_root": str(args.packed_root),
+        "relative_noise": args.relative_noise,
+        "probe_patches": args.probe_patches, "limit_train": args.limit_train, "limit_test": args.limit_test,
+        "reference_checkpoints": {cell.name: {"path": str(path), "signature": checkpoint_signature(path)}
+                                  for cell, path in references.items()},
+    }
+    out.mkdir(parents=True, exist_ok=True)
+    markers = out / ".trained"
+    markers.mkdir(exist_ok=True)
+    manifest_path = out / "manifest.json"
+    if manifest_path.exists():
+        if json.loads(manifest_path.read_text(encoding="utf-8")) != manifest:
+            raise ValueError(f"{out} has a different grid manifest. Use a new --out-dir for changed settings.")
+    elif args.publish_only or args.evaluate_only:
+        raise ValueError(f"No grid manifest in {out}")
+    else:
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    notifier = TelegramNotifier(enabled=not args.no_telegram)
+    mode = "Publishing" if args.publish_only else "Evaluating" if args.evaluate_only else "Training"
+    notifier.send(f"<b>PRISM recovery grid</b> {mode} {len(cells)} cells | seeds {html.escape(str(args.seeds))}")
+    root = out / "checkpoints"
+    status = [{**cell.__dict__, "training": "missing", "evaluation": "missing",
+               "probes": "missing" if args.probe_patches else "disabled"} for cell in cells]
+    if not (args.evaluate_only or args.publish_only):
+        for cell, entry in zip(cells, status):
+            if cell in references:
+                continue
+            ckpt, marker = cell.checkpoint(root), markers / cell.name
+            if ready_checkpoint(ckpt, marker):
+                continue
+            before = checkpoint_signature(ckpt) if ckpt.is_file() else None
+            if (do_train(args, cell, root, out / "logs" / f"{cell.name}-train.log") and
+                    ckpt.is_file() and ckpt.stat().st_size > 0 and checkpoint_signature(ckpt) != before):
+                marker.write_text(checkpoint_signature(ckpt), encoding="utf-8")
+            else:
+                entry["training"] = "failed"
+
+    records, inference_files, probe_files = [], [], []
+    for cell, entry in zip(cells, status):
+        if cell in references:
+            ckpt = references[cell]
+            entry["training"] = "reused"
+        else:
+            ckpt = cell.checkpoint(root)
+            if not ready_checkpoint(ckpt, markers / cell.name):
+                continue
+            entry["training"] = "complete"
+        output = out / "inference" / f"{cell.name}.json"
+        evaluated = markers / f"{cell.name}.evaluated"
+        if not (output.is_file() and ready_checkpoint(ckpt, evaluated)):
+            if args.publish_only:
+                continue
+            if not do_evaluate(args, cell, ckpt, output, out / "logs" / f"{cell.name}-inference.log"):
+                entry["evaluation"] = "failed"
+                continue
+            evaluated.write_text(checkpoint_signature(ckpt), encoding="utf-8")
+        records.append(json.loads(output.read_text(encoding="utf-8")))
+        inference_files.append(output)
+        entry["evaluation"] = "complete"
+        if args.probe_patches:
+            probe_file = out / "probes" / f"{cell.dataset}__{ckpt.stem}.json"
+            probed = markers / f"{cell.name}.probed"
+            if probe_file.is_file() and ready_checkpoint(ckpt, probed):
+                entry["probes"] = "complete"
+                probe_files.append(probe_file)
+            elif not args.publish_only:
+                if do_probes(args, cell, ckpt, out) and probe_file.is_file():
+                    diagnostics = json.loads(probe_file.read_text(encoding="utf-8"))
+                    missing_probe = any(isinstance(value, dict) and ("error" in value or value.get("skipped"))
+                                        for key, value in diagnostics.items() if key.startswith(("P1_", "P5_")))
+                    if not missing_probe:
+                        probed.write_text(checkpoint_signature(ckpt), encoding="utf-8")
+                    entry["probes"] = "partial" if missing_probe else "complete"
+                    probe_files.append(probe_file)
+                else:
+                    entry["probes"] = "failed"
+
+    probe_complete = sum(entry["probes"] == "complete" for entry in status)
+    probe_ok = not args.probe_patches or probe_complete == len(cells)
+    verdict_ok = True
+    if probe_files:
+        verdict_ok = run_stage([
+            sys.executable, "-u", "-m", "inference.verdict",
+            "--probes-dir", str(out / "probes"), "--out-dir", str(out / "tables"),
+            *(argument for path in probe_files for argument in ("--probe-file", str(path))),
+        ], out / "logs" / "probe-verdict.log")
+    bundle, tables = produce_report(out, records, status, args.datasets, args.seeds, args.models,
+                                    inference_files, probe_files, verdict_ok)
+    complete = len(records) == len(cells) and probe_ok and verdict_ok
+    summary = f"PRISM recovery {'complete' if complete else 'partial'}: {len(records)}/{len(cells)} evaluated"
+    if args.probe_patches:
+        summary += f", {probe_complete}/{len(cells)} probe sets complete"
+    print(f"{summary} | {bundle}", flush=True)
+    attachment_sent = True
+    if not args.no_telegram:
+        notifier.send(f"<b>{summary}</b>")
+        for table in tables:
+            notifier.send(f"<pre>{html.escape(table)}</pre>")
+        attachment_sent = notifier.send_document(bundle, caption=summary, fallback=False)
+        if not attachment_sent:
+            message = f"Telegram attachment unavailable; saved on disk: {bundle}"
+            print(message, flush=True)
+            notifier.send(html.escape(message))
+    return 0 if complete and attachment_sent else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -230,17 +230,17 @@ VRAM_PATTERN='Refusing to start: only'
 run_stage() {
     local label="$1"; shift
     local stage_log; stage_log="$(mktemp)"
+    local rc=0
     log_line "----- ${label} -----"
     if [[ -t 1 ]]; then
         "$@" 2>&1 | tee /dev/tty \
             | awk '{n=split($0,p,"\r"); if (p[n] ~ /[^[:space:]]/) {print p[n]; fflush()}}' \
             > "${stage_log}"
+        rc=${PIPESTATUS[0]}
     else
-        "$@" 2>&1 \
-            | awk '{n=split($0,p,"\r"); if (p[n] ~ /[^[:space:]]/) {print p[n]; fflush()}}' \
-            > "${stage_log}"
+        WANDB_CONSOLE="${WANDB_CONSOLE:-off}" TQDM_DISABLE=True \
+            "$@" > "${stage_log}" 2>&1 || rc=$?
     fi
-    local rc=${PIPESTATUS[0]}
     cat "${stage_log}" >> "${DRIVER_LOG}"
     if (( rc != 0 )); then
         {

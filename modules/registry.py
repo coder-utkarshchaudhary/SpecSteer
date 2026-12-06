@@ -40,6 +40,8 @@ per stream; the baselines return one) — downstream.py perturbs/interpolates ea
 tensor in place and feeds the list straight back to decode_latents.
 """
 
+from functools import partial
+
 from modules.vae_our import HSI_DualStream_PI_VAE
 from modules.vae_standard import VAE_Standard
 from modules.vae_3d import VAE_3D_SpatioSpectral
@@ -56,10 +58,12 @@ from modules.vae_fusion_pctf import (
     HSI_DualStream_Fusion_Constrained,
     HSI_DualStream_Fusion_Uncertainty,
 )
+from modules.vae_prism_recovery import RECOVERY_ARMS, PrismRecovery
 
 
 # CLI name -> model class.
 MODELS = {
+    **{name: partial(PrismRecovery, **options) for name, options in RECOVERY_ARMS.items()},
     "vae-our": HSI_DualStream_PI_VAE,
     "vae-standard": VAE_Standard,
     "vae-3d-spatio-spectral": VAE_3D_SpatioSpectral,
@@ -84,6 +88,7 @@ MODELS = {
 # Models whose loss is intrinsically physics-informed (SAM baked in). These have
 # no separate "standard" variant — train.py rejects --loss standard for them.
 PHYSICS_ONLY = {
+    *RECOVERY_ARMS,
     "vae-our",
     "vae-our-nl",
     "vae-our-specvit",

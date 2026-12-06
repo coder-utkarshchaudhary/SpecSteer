@@ -303,6 +303,7 @@ def build_dataloader(
     prefetch_factor: int = 4,
     cache_ram: bool = False,
     limit: int = None,
+    generator: torch.Generator | None = None,
 ) -> DataLoader:
     """
     Convenience factory. Returns a DataLoader whose batches are (B, H, W, C)
@@ -332,6 +333,7 @@ def build_dataloader(
         num_workers=num_workers,
         pin_memory=pin_memory,
         drop_last=(split == "train"),
+        generator=generator,
     )
     if num_workers > 0:
         kwargs["persistent_workers"] = True

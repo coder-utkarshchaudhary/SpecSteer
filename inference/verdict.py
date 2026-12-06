@@ -54,9 +54,9 @@ METRICS = {
 }
 
 
-def load_cells(d: Path) -> list[dict]:
+def load_cells(d: Path, paths: list[Path] | None = None) -> list[dict]:
     out = []
-    for f in sorted(d.glob("*.json")):
+    for f in sorted(d.glob("*.json") if paths is None else paths):
         if f.name.startswith("floors_"):
             continue
         try:
@@ -343,13 +343,15 @@ def main() -> int:
         description="Aggregate diagnostic results into probes.csv, stats.csv, "
                     "DIAGNOSTICS.txt.")
     ap.add_argument("--probes-dir", type=Path, default=Path("results/probes"))
+    ap.add_argument("--probe-file", type=Path, action="append",
+                    help="Aggregate only these probe JSONs (repeatable)")
     ap.add_argument("--out-dir", type=Path, default=Path("results"))
     ap.add_argument("--prereg", type=Path,
                     default=REPO_ROOT / "inference" / "preregistration.yaml")
     args = ap.parse_args()
 
     cfg = yaml.safe_load(args.prereg.read_text())
-    cells = load_cells(args.probes_dir)
+    cells = load_cells(args.probes_dir, args.probe_file)
     if not cells:
         print(f"no diagnostic results under {args.probes_dir}")
         return 1

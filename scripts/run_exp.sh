@@ -2,9 +2,13 @@
 
 set -euo pipefail
 export PYTHONPATH=.
+export WANDB_CONSOLE="${WANDB_CONSOLE:-off}"
+export TQDM_DISABLE=True
 
 mkdir -p logs results/pctf_nocontract
 LOG="logs/nov21_$(date +%Y%m%d-%H%M%S).log"
+printf 'Experiment log: %s\n' "$LOG"
+exec >> "$LOG" 2>&1
 
 {
   echo "=== 1/4  latent-noise, paper models: dry-run, then real run ==="
@@ -35,4 +39,4 @@ LOG="logs/nov21_$(date +%Y%m%d-%H%M%S).log"
     --ckpt-dir model_pctf_v2 --models vae-fusion-sam-penalty,vae-fusion-constrained,vae-fusion-uncertainty \
     --datasets IIRS,AVIRIS,CRIMS --out-dir results/final_latent_noise_pctf_v2
   echo "=== ALL DONE ==="
-} 2>&1 | tee -a "$LOG"
+}

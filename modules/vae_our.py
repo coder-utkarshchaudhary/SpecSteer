@@ -181,7 +181,11 @@ class HSI_DualStream_PI_VAE(nn.Module):
         Returns:
             dict(loss=, mse=, kld=, sam=) — all scalar tensors.
         """
-        recon_final, recon_s, recon_p, mu_s, logvar_s, mu_p, logvar_p = self(x)
+        return self.reconstruction_terms(x, self(x), beta, lambda_physics, use_physics)
+
+    def reconstruction_terms(self, x, outputs, beta, lambda_physics, use_physics):
+        """Score a forward pass against its clean reconstruction target."""
+        recon_final, recon_s, recon_p, mu_s, logvar_s, mu_p, logvar_p = outputs
 
         # --- Multi-branch reconstruction MSE, as a weighted MEAN -------------
         # Two invariants, both deliberate:
