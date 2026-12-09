@@ -1,0 +1,2 @@
+command_for_10/12/26 - 
+mkdir -p logs && nohup bash scripts/run_prism_recovery.sh --focused-recovery --relative-noise --by-dataset --defer-telegram > "logs/prism_recovery_focused_$(date +%Y%m%d-%H%M%S).log" 2>&1 < /dev/null &
