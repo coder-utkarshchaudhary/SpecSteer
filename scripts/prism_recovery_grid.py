@@ -4,6 +4,7 @@ import argparse
 import html
 import json
 import os
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -21,6 +22,11 @@ MODELS = (
     "prism-mask", "prism-adapter", "prism-gate-shared", "prism-gate",
     "prism-multiscale", "prism-continuum", "prism-joint",
 )
+FOCUSED_MODELS = (
+    L3, "prism-corruption-control", "prism-mask", "prism-continuum",
+    "prism-mask-robust", "prism-continuum-robust",
+)
+AVAILABLE_MODELS = tuple(dict.fromkeys((*MODELS, *FOCUSED_MODELS)))
 
 
 @dataclass(frozen=True)
@@ -39,8 +45,10 @@ class Cell:
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--datasets", default=",".join(DATASETS))
-    parser.add_argument("--models", default=",".join(MODELS))
+    parser.add_argument("--datasets")
+    parser.add_argument("--models")
+    parser.add_argument("--focused-recovery", action="store_true",
+                        help="Run the AVIRIS/CRISM mask and continuum grid with the original L3 gate")
     parser.add_argument("--seeds", default="67,69")
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--patience", type=int, default=60,
@@ -55,7 +63,7 @@ def parse_args():
     parser.add_argument("--packed-root", type=Path, default=Path("data/packed"))
     parser.add_argument("--reference-ckpt-dir", type=Path, default=Path("model"),
                         help="Directory containing existing dataset subdirectories with best-SAM L3 checkpoints")
-    parser.add_argument("--out-dir", type=Path, default=Path("results/prism_recovery"))
+    parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--no-telegram", action="store_true")
     parser.add_argument("--no-wandb", action="store_true")
     parser.add_argument("--input-noise", action="store_true",
@@ -69,18 +77,29 @@ def parse_args():
                         help="Rebuild and deliver tables from available cached inference")
     parser.add_argument("--by-dataset", action="store_true",
                         help="Train, evaluate and publish each dataset before moving to the next")
+    parser.add_argument("--defer-telegram", action="store_true",
+                        help="Save each dataset ZIP locally and upload queued ZIPs after the last dataset")
     parser.add_argument("--skip-training-for", default="",
                         help="Comma-separated datasets to evaluate from completed checkpoints in --by-dataset mode")
     args = parser.parse_args()
+    if args.datasets is None:
+        args.datasets = ",".join(DATASETS[1:] if args.focused_recovery else DATASETS)
+    if args.models is None:
+        args.models = ",".join(FOCUSED_MODELS if args.focused_recovery else MODELS)
+    if args.out_dir is None:
+        args.out_dir = Path("results/prism_recovery_focused" if args.focused_recovery else "results/prism_recovery")
     try:
         args.datasets = tuple(dict.fromkeys(item.strip().upper() for item in args.datasets.split(",")))
         requested = tuple(dict.fromkeys(item.strip() for item in args.models.split(",")))
         args.seeds = tuple(dict.fromkeys(int(seed) for seed in args.seeds.split(",")))
-        if not set(args.datasets) <= set(DATASETS) or not set(requested) <= set(MODELS):
-            raise ValueError(f"Supported datasets: {DATASETS}. Supported models: {MODELS}.")
+        if not set(args.datasets) <= set(DATASETS) or not set(requested) <= set(AVAILABLE_MODELS):
+            raise ValueError(f"Supported datasets: {DATASETS}. Supported models: {AVAILABLE_MODELS}.")
         if "prism-adapter" in requested and L3 not in requested:
             raise ValueError("prism-adapter requires the existing vae-our-nl reference in the grid")
-        args.models = tuple(model for model in MODELS if model in requested)
+        model_order = FOCUSED_MODELS if args.focused_recovery else AVAILABLE_MODELS
+        if args.focused_recovery and not set(requested) <= set(model_order):
+            raise ValueError(f"Supported focused models: {FOCUSED_MODELS}.")
+        args.models = tuple(model for model in model_order if model in requested)
         if any(seed < 0 for seed in args.seeds) or min(args.epochs, args.patience, args.microbatch, args.eval_batch) < 1:
             raise ValueError("Use positive epoch and batch values, and nonnegative seeds")
         if min(args.workers, args.probe_patches, args.limit_train, args.limit_test) < 0 or any(
@@ -96,6 +115,8 @@ def parse_args():
         if args.skip_training_for and (
                 not args.by_dataset or not args.skip_training_for <= set(args.datasets)):
             raise ValueError("--skip-training-for requires --by-dataset and datasets in the grid")
+        if args.defer_telegram and not args.by_dataset:
+            raise ValueError("--defer-telegram requires --by-dataset")
     except ValueError as exc:
         parser.error(str(exc))
     args.out_dir = args.out_dir.resolve()
@@ -199,6 +220,110 @@ def checkpoint_signature(path):
     return f"{stat.st_size}:{stat.st_mtime_ns}"
 
 
+class DeferredReports:
+    def __init__(self, args, notifier):
+        self.out = args.out_dir
+        self.datasets = args.datasets
+        self.notifier = notifier
+        self.enabled = not args.no_telegram
+
+    def log(self, event, dataset=None):
+        log = self.out / "logs" / "telegram-delivery.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
+                                     "event": event, "dataset": dataset}) + "\n")
+
+    def state_path(self, dataset):
+        return self.out / "by-dataset" / dataset / "telegram-delivery.json"
+
+    def read(self, dataset):
+        path = self.state_path(dataset)
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+    def write(self, dataset, state):
+        path = self.state_path(dataset)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def stage(self, dataset, bundle, tables, summary, complete):
+        self.write(dataset, {"file": bundle.name, "tables": tables, "summary": summary,
+                             "complete": complete, "sent": False})
+        self.log("zip_saved", dataset)
+
+    def deliver(self, reason):
+        if not self.enabled:
+            return True
+        ok = True
+        self.log(f"delivery_{reason}")
+        for dataset in self.datasets:
+            state = self.read(dataset)
+            if not state or state["sent"]:
+                continue
+            bundle = self.state_path(dataset).parent / state["file"]
+            self.log("zip_upload_started", dataset)
+            if not self.notifier.send_document(bundle, caption=state["summary"], fallback=False):
+                self.log("zip_upload_failed", dataset)
+                print(f"Telegram upload failed. ZIP remains queued at {bundle}", flush=True)
+                ok = False
+                continue
+            state["sent"] = True
+            self.write(dataset, state)
+            self.log("zip_upload_succeeded", dataset)
+            for table in state["tables"]:
+                sent = self.notifier.send(f"<pre>{html.escape(table)}</pre>")
+                self.log("summary_accepted" if sent else "summary_failed", dataset)
+        return ok
+
+
+def interrupt_grid(signum, _frame):
+    raise KeyboardInterrupt(f"Received {signal.Signals(signum).name}")
+
+
+def run_datasets(args, cells, references, notifier):
+    deferred = DeferredReports(args, notifier) if args.defer_telegram else None
+    handlers = {}
+    if deferred:
+        for name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, name, None)
+            if sig is not None and signal.getsignal(sig) != signal.SIG_IGN:
+                handlers[sig] = signal.signal(sig, interrupt_grid)
+    try:
+        if deferred and not deferred.deliver("startup"):
+            return 1
+        for dataset in args.datasets:
+            report_root = args.out_dir / "by-dataset" / dataset
+            if deferred:
+                state = deferred.read(dataset)
+                if state.get("complete") and (report_root / state["file"]).is_file():
+                    deferred.log("completed_dataset_reused", dataset)
+                    continue
+            group = [cell for cell in cells if cell.dataset == dataset]
+            result = run_group(args, group, references, notifier, (dataset,), report_root,
+                               evaluate_only=args.evaluate_only or dataset in args.skip_training_for,
+                               deferred=deferred)
+            if result:
+                if deferred:
+                    deferred.deliver("incomplete")
+                return result
+        return 0 if not deferred or deferred.deliver("finished") else 1
+    except KeyboardInterrupt:
+        if deferred is None:
+            raise
+        deferred.log("interrupted")
+        deferred.deliver("interrupted")
+        return 130
+    except Exception:
+        if deferred:
+            deferred.log("run_failed")
+            deferred.deliver("failed")
+        raise
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
 def main():
     args = parse_args()
     cells = [Cell(dataset, model, seed) for dataset, model, seed in product(args.datasets, args.models, args.seeds)]
@@ -223,11 +348,14 @@ def main():
         print(f"Evaluation: deterministic reconstruction, six latent sigmas, two dropout masks, "
               f"interpolation and P1–P5 ({args.probe_patches} probe patches)")
         if args.by_dataset:
+            report_action = "evaluate and save ZIP" if args.defer_telegram else "evaluate and publish"
             for dataset in args.datasets:
                 action = ("publish cached results" if args.publish_only else
-                          "evaluate and publish" if args.evaluate_only or dataset in args.skip_training_for else
-                          "train, evaluate and publish")
+                          report_action if args.evaluate_only or dataset in args.skip_training_for else
+                          f"train, {report_action}")
                 print(f"{dataset}: {action}")
+            if args.defer_telegram:
+                print("Save ZIPs per dataset; upload after the final dataset or on an interruption.")
         return 0
 
     from utils.notify import TelegramNotifier
@@ -266,19 +394,12 @@ def main():
 
     notifier = TelegramNotifier(enabled=not args.no_telegram)
     if args.by_dataset:
-        for dataset in args.datasets:
-            group = [cell for cell in cells if cell.dataset == dataset]
-            report_root = out / "by-dataset" / dataset
-            result = run_group(args, group, references, notifier, (dataset,), report_root,
-                               evaluate_only=args.evaluate_only or dataset in args.skip_training_for)
-            if result:
-                return result
-        return 0
+        return run_datasets(args, cells, references, notifier)
     return run_group(args, cells, references, notifier, args.datasets, out,
                      evaluate_only=args.evaluate_only)
 
 
-def run_group(args, cells, references, notifier, datasets, report_root, *, evaluate_only):
+def run_group(args, cells, references, notifier, datasets, report_root, *, evaluate_only, deferred=None):
     out = args.out_dir
     markers = out / ".trained"
     if args.by_dataset and not args.publish_only:
@@ -286,6 +407,8 @@ def run_group(args, cells, references, notifier, datasets, report_root, *, evalu
     group_name = datasets[0] if args.by_dataset else "grid"
     mode = "Publishing" if args.publish_only else "Evaluating" if evaluate_only else "Training"
     notifier.send(f"<b>PRISM recovery {group_name}</b> {mode} {len(cells)} cells | seeds {html.escape(str(args.seeds))}")
+    if deferred:
+        deferred.log("dataset_started", group_name)
     root = out / "checkpoints"
     status = [{**cell.__dict__, "training": "missing", "evaluation": "missing",
                "probes": "missing" if args.probe_patches else "disabled"} for cell in cells]
@@ -303,6 +426,9 @@ def run_group(args, cells, references, notifier, datasets, report_root, *, evalu
             else:
                 entry["training"] = "failed"
 
+    if deferred:
+        deferred.log("evaluation_started", group_name)
+        notifier.send(f"<b>PRISM recovery {group_name}</b> evaluating completed checkpoints")
     records, inference_files, probe_files = [], [], []
     for cell, entry in zip(cells, status):
         if cell in references:
@@ -359,6 +485,10 @@ def run_group(args, cells, references, notifier, datasets, report_root, *, evalu
     if args.probe_patches:
         summary += f", {probe_complete}/{len(cells)} probe sets complete"
     print(f"{summary} | {bundle}", flush=True)
+    if deferred:
+        deferred.stage(group_name, bundle, tables, summary, complete)
+        notifier.send(f"<b>{summary}</b>. ZIP saved locally and queued for delivery.")
+        return 0 if complete else 1
     attachment_sent = True
     if not args.no_telegram:
         notifier.send(f"<b>{summary}</b>")

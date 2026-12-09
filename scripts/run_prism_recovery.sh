@@ -19,4 +19,4 @@ done
 
 source scripts/grid_lock.sh
 acquire_grid_lock "PRISM recovery grid"
-"$PY" -u -m scripts.prism_recovery_grid "$@"
+exec "$PY" -u -m scripts.prism_recovery_grid "$@"

@@ -118,6 +118,9 @@ class Decoder(nn.Module):
         self.transposeconv1D_block = nn.Sequential(*layers)
 
     def forward(self, z):
+        return torch.sigmoid(self.forward_logits(z))
+
+    def forward_logits(self, z):
         """
         z: (B, spectral_latent_dim, H, W)
         returns:
@@ -160,10 +163,7 @@ class Decoder(nn.Module):
         x = x.reshape(batch, h, w, settings.input_channels)
         # (B, H, W, input_channels)
 
-        # Sigmoid on the raw decoder output, matching every baseline decoder.
-        # The fusion in HSI_DualStream_PI_VAE is a convex blend of the two
-        # branch reconstructions and must not squash again downstream.
-        return torch.sigmoid(x)
+        return x
 
 
 class SpectralEncoderDecoder(nn.Module):

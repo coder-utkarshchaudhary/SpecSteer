@@ -249,11 +249,13 @@ def produce_report(out, records, status, datasets, seeds, models, inference_file
     files.append(report)
     bundle_name = "prism-recovery-results.zip" if report_root == out else f"prism-recovery-{datasets[0]}.zip"
     bundle = report_root / bundle_name
-    with ZipFile(bundle, "w", ZIP_DEFLATED) as archive:
+    temp_bundle = bundle.with_suffix(".zip.tmp")
+    with ZipFile(temp_bundle, "w", ZIP_DEFLATED) as archive:
         probe_tables = ([report_dir / name for name in ("probes.csv", "stats.csv", "DIAGNOSTICS.txt")]
                         if probe_files and verdict_ok else [])
         for path in [out / "manifest.json", *files, *probe_tables, *probe_files, *inference_files]:
             if path.is_file():
                 base = report_root if path.is_relative_to(report_root) else out
                 archive.write(path, arcname=path.relative_to(base))
+    temp_bundle.replace(bundle)
     return bundle, telegram

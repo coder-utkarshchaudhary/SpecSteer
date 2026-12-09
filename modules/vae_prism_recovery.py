@@ -11,11 +11,13 @@ from utils.config import settings
 
 RECOVERY_ARMS = {
     "prism-mask": {"completion": True},
+    "prism-mask-robust": {"completion": True, "matched_corruption": True},
     "prism-adapter": {"adapters": True},
     "prism-gate-shared": {"reliability": True, "wavelength_groups": False},
     "prism-gate": {"reliability": True},
     "prism-multiscale": {"multiscale": True},
     "prism-continuum": {"continuum": True},
+    "prism-continuum-robust": {"residual_continuum": True, "matched_corruption": True},
     "prism-joint": {"completion": True, "adapters": True, "reliability": True},
     "prism-corruption-control": {"matched_corruption": True},
 }
@@ -139,15 +141,34 @@ class ContinuumDecoder(nn.Module):
 
     def forward(self, z):
         local = self.local(z)
-        knots = self.continuum(z).permute(0, 2, 3, 1).reshape(-1, 1, 8)
-        continuum = F.interpolate(knots, size=local.shape[-1], mode="linear",
-                                  align_corners=True).reshape_as(local)
+        continuum = interpolate_continuum(self.continuum(z), local)
         return torch.sigmoid(continuum + 2.0 * (local - 0.5))
+
+
+def interpolate_continuum(knots, reference):
+    knots = knots.permute(0, 2, 3, 1).reshape(-1, 1, knots.shape[1])
+    return F.interpolate(knots, size=reference.shape[-1], mode="linear",
+                         align_corners=True).reshape_as(reference)
+
+
+class ResidualContinuumDecoder(nn.Module):
+    """Keep the original spectral logits and learn a smooth correction."""
+
+    def __init__(self, decoder):
+        super().__init__()
+        self.decoder = decoder
+        self.continuum = zero_init(nn.Conv2d(settings.spectral_latent_dim, 8, 1))
+
+    def forward(self, z):
+        logits = self.decoder.forward_logits(z)
+        correction = interpolate_continuum(self.continuum(z), logits)
+        return torch.sigmoid(logits + correction.to(dtype=logits.dtype))
 
 
 class PrismRecovery(HSI_DualStream_PI_VAE_NL):
     def __init__(self, *, completion=False, adapters=False, reliability=False,
-                 multiscale=False, continuum=False, matched_corruption=False, wavelength_groups=True):
+                 multiscale=False, continuum=False, residual_continuum=False,
+                 matched_corruption=False, wavelength_groups=True):
         super().__init__()
         self.completion = completion
         self.adapters = adapters
@@ -172,6 +193,8 @@ class PrismRecovery(HSI_DualStream_PI_VAE_NL):
             self.spatial_stream.decoder = TwoScaleDecoder()
         if continuum:
             self.spectral_stream.decoder = ContinuumDecoder()
+        if residual_continuum:
+            self.spectral_stream.decoder = ResidualContinuumDecoder(self.spectral_stream.decoder)
 
     def initialize_frozen_backbone(self, state):
         """Load native L3 weights for the standalone adapter experiment."""

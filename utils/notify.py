@@ -164,7 +164,7 @@ class TelegramNotifier:
                 return False
             return True
         except Exception as e:
-            _LOG.warning("Telegram sendDocument failed: %s", e)
+            _LOG.warning("Telegram sendDocument failed: %s", type(e).__name__)
             return False
 
     def _send_one(self, text: str) -> bool:
@@ -196,7 +196,7 @@ class TelegramNotifier:
                 return False
             return True
         except Exception as e:
-            _LOG.warning("relay POST failed: %s", e)
+            _LOG.warning("relay POST failed: %s", type(e).__name__)
             return False
 
     def _post_direct(self, text: str) -> bool:
@@ -219,7 +219,7 @@ class TelegramNotifier:
                 return False
             return True
         except Exception as e:
-            _LOG.warning("Telegram sendMessage failed: %s", e)
+            _LOG.warning("Telegram sendMessage failed: %s", type(e).__name__)
             return False
 
 
