@@ -79,7 +79,9 @@ class ReliabilityFusion(nn.Module):
             groups = F.interpolate(weights[..., 1:].reshape(-1, 1, 8), size=spatial.shape[-1],
                                    mode="linear", align_corners=True).reshape_as(spatial)
             weights = weights[..., :1] + groups
-        alpha = torch.sigmoid(weights)
+        # Autocast can promote the gate weights while the decoders return BF16.
+        # lerp requires a tensor weight to match the decoder dtype.
+        alpha = torch.sigmoid(weights).to(dtype=spectral.dtype)
         return torch.lerp(spectral, spatial, alpha)
 
 
