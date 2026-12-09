@@ -157,8 +157,10 @@ def markdown_table(rows, columns, rankings=()):
     return result
 
 
-def produce_report(out, records, status, datasets, seeds, models, inference_files, probe_files, verdict_ok):
-    report_dir = out / "tables"
+def produce_report(out, records, status, datasets, seeds, models, inference_files, probe_files, verdict_ok,
+                   *, report_root=None):
+    report_root = out if report_root is None else report_root
+    report_dir = report_root / "tables"
     report_dir.mkdir(parents=True, exist_ok=True)
     files = []
     summaries = {}
@@ -245,11 +247,13 @@ def produce_report(out, records, status, datasets, seeds, models, inference_file
     report = report_dir / "results.md"
     report.write_text("\n".join(final), encoding="utf-8")
     files.append(report)
-    bundle = out / "prism-recovery-results.zip"
+    bundle_name = "prism-recovery-results.zip" if report_root == out else f"prism-recovery-{datasets[0]}.zip"
+    bundle = report_root / bundle_name
     with ZipFile(bundle, "w", ZIP_DEFLATED) as archive:
         probe_tables = ([report_dir / name for name in ("probes.csv", "stats.csv", "DIAGNOSTICS.txt")]
                         if probe_files and verdict_ok else [])
         for path in [out / "manifest.json", *files, *probe_tables, *probe_files, *inference_files]:
             if path.is_file():
-                archive.write(path, arcname=path.relative_to(out))
+                base = report_root if path.is_relative_to(report_root) else out
+                archive.write(path, arcname=path.relative_to(base))
     return bundle, telegram

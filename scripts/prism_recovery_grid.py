@@ -67,6 +67,10 @@ def parse_args():
                         help="Use this grid's completed training cells and retry missing inference")
     parser.add_argument("--publish-only", action="store_true",
                         help="Rebuild and deliver tables from available cached inference")
+    parser.add_argument("--by-dataset", action="store_true",
+                        help="Train, evaluate and publish each dataset before moving to the next")
+    parser.add_argument("--skip-training-for", default="",
+                        help="Comma-separated datasets to evaluate from completed checkpoints in --by-dataset mode")
     args = parser.parse_args()
     try:
         args.datasets = tuple(dict.fromkeys(item.strip().upper() for item in args.datasets.split(",")))
@@ -86,6 +90,12 @@ def parse_args():
             raise ValueError("--limit-train must allow at least one effective batch")
         if args.evaluate_only and args.publish_only:
             raise ValueError("Choose one of --evaluate-only or --publish-only")
+        args.skip_training_for = frozenset(
+            item.strip().upper() for item in args.skip_training_for.split(",") if item.strip()
+        )
+        if args.skip_training_for and (
+                not args.by_dataset or not args.skip_training_for <= set(args.datasets)):
+            raise ValueError("--skip-training-for requires --by-dataset and datasets in the grid")
     except ValueError as exc:
         parser.error(str(exc))
     args.out_dir = args.out_dir.resolve()
@@ -94,7 +104,7 @@ def parse_args():
     return args
 
 
-def preflight(args):
+def preflight(args, datasets, *, evaluate_only):
     import numpy as np
     import torch
 
@@ -107,9 +117,9 @@ def preflight(args):
     print(f"GPU: {props.name}, {props.total_memory / 1024**3:.1f} GiB", flush=True)
     if not set(args.models) <= set(MODEL_NAMES):
         raise ValueError("Run manifest contains an unregistered model")
-    splits = (("train", "test") if args.probe_patches or args.relative_noise else ("test",)) if args.evaluate_only else (
+    splits = (("train", "test") if args.probe_patches or args.relative_noise else ("test",)) if evaluate_only else (
         "train", "valid", "test")
-    for dataset in args.datasets:
+    for dataset in datasets:
         for split in splits:
             path = args.packed_root / dataset / f"{split}.npy"
             shape = np.load(path, mmap_mode="r", allow_pickle=False).shape
@@ -193,7 +203,9 @@ def main():
     args = parse_args()
     cells = [Cell(dataset, model, seed) for dataset, model, seed in product(args.datasets, args.models, args.seeds)]
     references = {cell: cell.checkpoint(args.reference_ckpt_dir) for cell in cells if cell.model == L3}
-    print(f"PRISM recovery | {len(cells)} evaluation cells | {len(cells) - len(references)} to train "
+    to_train = 0 if args.evaluate_only or args.publish_only else sum(
+        cell not in references and cell.dataset not in args.skip_training_for for cell in cells)
+    print(f"PRISM recovery | {len(cells)} evaluation cells | {to_train} eligible for training "
           f"| {len(references)} existing L3 checkpoints | {args.epochs} epochs | patience {args.patience} | best SAM")
     print(f"seeds={args.seeds}, microbatch={args.microbatch}, inference batch={args.eval_batch}")
     for dataset in args.datasets:
@@ -210,6 +222,12 @@ def main():
             print(f"{index:02d}/{len(cells):02d} {cell.name}{detail}")
         print(f"Evaluation: deterministic reconstruction, six latent sigmas, two dropout masks, "
               f"interpolation and P1–P5 ({args.probe_patches} probe patches)")
+        if args.by_dataset:
+            for dataset in args.datasets:
+                action = ("publish cached results" if args.publish_only else
+                          "evaluate and publish" if args.evaluate_only or dataset in args.skip_training_for else
+                          "train, evaluate and publish")
+                print(f"{dataset}: {action}")
         return 0
 
     from utils.notify import TelegramNotifier
@@ -221,8 +239,8 @@ def main():
     if missing:
         paths = "\n".join(str(path) for path in missing)
         raise FileNotFoundError(f"Missing existing L3 checkpoints. Set --reference-ckpt-dir to their root.\n{paths}")
-    if not args.publish_only:
-        preflight(args)
+    if not (args.by_dataset or args.publish_only):
+        preflight(args, args.datasets, evaluate_only=args.evaluate_only)
     manifest = {
         "protocol": 2, "datasets": list(args.datasets), "models": list(args.models), "seeds": list(args.seeds),
         "epochs": args.epochs, "patience": args.patience, "select": "sam", "loss": "physics",
@@ -247,12 +265,31 @@ def main():
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     notifier = TelegramNotifier(enabled=not args.no_telegram)
-    mode = "Publishing" if args.publish_only else "Evaluating" if args.evaluate_only else "Training"
-    notifier.send(f"<b>PRISM recovery grid</b> {mode} {len(cells)} cells | seeds {html.escape(str(args.seeds))}")
+    if args.by_dataset:
+        for dataset in args.datasets:
+            group = [cell for cell in cells if cell.dataset == dataset]
+            report_root = out / "by-dataset" / dataset
+            result = run_group(args, group, references, notifier, (dataset,), report_root,
+                               evaluate_only=args.evaluate_only or dataset in args.skip_training_for)
+            if result:
+                return result
+        return 0
+    return run_group(args, cells, references, notifier, args.datasets, out,
+                     evaluate_only=args.evaluate_only)
+
+
+def run_group(args, cells, references, notifier, datasets, report_root, *, evaluate_only):
+    out = args.out_dir
+    markers = out / ".trained"
+    if args.by_dataset and not args.publish_only:
+        preflight(args, datasets, evaluate_only=evaluate_only)
+    group_name = datasets[0] if args.by_dataset else "grid"
+    mode = "Publishing" if args.publish_only else "Evaluating" if evaluate_only else "Training"
+    notifier.send(f"<b>PRISM recovery {group_name}</b> {mode} {len(cells)} cells | seeds {html.escape(str(args.seeds))}")
     root = out / "checkpoints"
     status = [{**cell.__dict__, "training": "missing", "evaluation": "missing",
                "probes": "missing" if args.probe_patches else "disabled"} for cell in cells]
-    if not (args.evaluate_only or args.publish_only):
+    if not (evaluate_only or args.publish_only):
         for cell, entry in zip(cells, status):
             if cell in references:
                 continue
@@ -312,13 +349,13 @@ def main():
     if probe_files:
         verdict_ok = run_stage([
             sys.executable, "-u", "-m", "inference.verdict",
-            "--probes-dir", str(out / "probes"), "--out-dir", str(out / "tables"),
+            "--probes-dir", str(out / "probes"), "--out-dir", str(report_root / "tables"),
             *(argument for path in probe_files for argument in ("--probe-file", str(path))),
-        ], out / "logs" / "probe-verdict.log")
-    bundle, tables = produce_report(out, records, status, args.datasets, args.seeds, args.models,
-                                    inference_files, probe_files, verdict_ok)
+        ], out / "logs" / ("probe-verdict.log" if not args.by_dataset else f"{group_name}-probe-verdict.log"))
+    bundle, tables = produce_report(out, records, status, datasets, args.seeds, args.models,
+                                    inference_files, probe_files, verdict_ok, report_root=report_root)
     complete = len(records) == len(cells) and probe_ok and verdict_ok
-    summary = f"PRISM recovery {'complete' if complete else 'partial'}: {len(records)}/{len(cells)} evaluated"
+    summary = f"PRISM recovery {group_name} {'complete' if complete else 'partial'}: {len(records)}/{len(cells)} evaluated"
     if args.probe_patches:
         summary += f", {probe_complete}/{len(cells)} probe sets complete"
     print(f"{summary} | {bundle}", flush=True)

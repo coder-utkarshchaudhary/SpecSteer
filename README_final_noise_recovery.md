@@ -184,6 +184,14 @@ The default grid evaluates absolute latent noise. The command above also evaluat
 
 Restart with the same flags and output directory after an interruption. Trained cells with matching best-SAM checkpoints are reused. Use `--evaluate-only` with the same grid flags to retry evaluation, or `--publish-only` to rebuild and resend the bundle from cached evaluation. Use a fresh `--out-dir` when changing grid settings. Completed training sends the existing per-model START/heartbeat/final messages, with heartbeats every 10 epochs. The combined results are sent after evaluation with cell coverage and failure status.
 
+To evaluate an already trained IIRS run first and send one ZIP per dataset before moving on, keep the original grid flags and add the sequencing options:
+
+```bash
+bash scripts/run_prism_recovery.sh --relative-noise --by-dataset --skip-training-for IIRS
+```
+
+IIRS uses completed checkpoints. AVIRIS and CRISM each train any unfinished cells, evaluate, and publish before the next dataset starts. The launcher stops at a partial stage or failed attachment. Dataset reports are saved under `results/prism_recovery/by-dataset/{IIRS,AVIRIS,CRIMS}/`. The repository uses `CRIMS` as the CRISM dataset ID. A retry can resend a previously published ZIP.
+
 ### Outputs and Telegram
 
 - Per-checkpoint JSON in `inference/` and P1–P5 probe files in `probes/`. P1–P4 use up to 64 matched test patches, and P5 uses up to eight from that sample. `tables/` includes the existing probes verdict and paired statistics when probe files are available.
